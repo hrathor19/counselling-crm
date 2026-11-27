@@ -1139,6 +1139,11 @@ export function LeadDetailDrawer({ leadId, onClose, canSubmitFeedback = false }:
   const agentName = session?.user?.name ?? 'Your Counsellor';
   // Counselling Agents shouldn't see lead-source info they have no use for.
   const showLeadType = session?.user?.role !== 'COUNSELLING_AGENT';
+  // Timeline shows who uploaded/approved/assigned the lead — team-management
+  // history an agent has no reason to see. Every other role keeps it.
+  const visibleTabs = session?.user?.role === 'COUNSELLING_AGENT'
+    ? TABS.filter((t) => t.key !== 'timeline')
+    : TABS;
 
   const { toast: drawerToast } = useToast();
 
@@ -1273,7 +1278,7 @@ export function LeadDetailDrawer({ leadId, onClose, canSubmitFeedback = false }:
 
         {/* ── Tabs ───────────────────────────────────────────────── */}
         <div className="flex border-b border-border shrink-0 overflow-x-auto scrollbar-none [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
-          {TABS.map(({ key, label, Icon }) => (
+          {visibleTabs.map(({ key, label, Icon }) => (
             <button
               key={key}
               onClick={() => setActiveTab(key)}
