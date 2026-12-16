@@ -6,7 +6,8 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { AGENT_ZONES } from '@/lib/college-attributes';
-import { Plus, Pencil, UserX, UserCheck, Loader2, Search } from 'lucide-react';
+import { Plus, Pencil, UserX, UserCheck, Loader2, Search, PhoneIncoming } from 'lucide-react';
+import { Switch } from '@/components/ui/switch';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -66,6 +67,8 @@ const userSchema = z.object({
   // on reports; language is free text because the real list is long and regional.
   zone: z.string().optional(),
   language: z.string().max(80).optional(),
+  // After-call feedback popup — see User.postCallPopup in schema.prisma.
+  postCallPopup: z.boolean().optional(),
 });
 
 type UserForm = z.infer<typeof userSchema>;
@@ -87,6 +90,7 @@ interface UserRecord {
   email: string;
   phone?: string | null;
   dialshreeId?: string | null;
+  postCallPopup?: boolean;
   zone?: string | null;
   language?: string | null;
   role: string;
@@ -108,6 +112,29 @@ const ROLE_LABELS: Record<string, string> = {
   COUNSELLING_TL: 'Counselling TL',
   COUNSELLING_AGENT: 'Counselling Agent',
 };
+
+/**
+ * The After-call popup switch as it appears in the create / edit dialogs —
+ * a whole clickable row with the explanation beside it, since "popup" alone
+ * does not tell an admin which agents should have it.
+ */
+function PostCallPopupField({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg border border-border/60 bg-muted/20 p-3">
+      <span className="flex items-start gap-2.5">
+        <PhoneIncoming className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+        <span className="space-y-0.5">
+          <span className="block text-sm font-medium">After-call feedback popup</span>
+          <span className="block text-[11px] leading-snug text-muted-foreground">
+            For inbound / one-way calling. As soon as a call ends, the lead and a feedback form pop up on
+            this user&apos;s screen. Leave off for click-to-call agents.
+          </span>
+        </span>
+      </span>
+      <Switch checked={checked} onCheckedChange={onChange} className="mt-0.5 shrink-0" />
+    </label>
+  );
+}
 
 export default function SuperAdminPage() {
   const { toast } = useToast();
@@ -150,6 +177,7 @@ export default function SuperAdminPage() {
       password: '',
       phone: user.phone ?? '',
       dialshreeId: user.dialshreeId ?? '',
+      postCallPopup: user.postCallPopup ?? false,
       zone: user.zone ?? '',
       language: user.language ?? '',
       role: user.role as typeof ROLES[number],
@@ -204,6 +232,42 @@ export default function SuperAdminPage() {
       toast({ title: 'User updated' });
       queryClient.invalidateQueries({ queryKey: ['users'] });
     },
+  });
+
+  /**
+   * The table's inline After-call popup switch.
+   *
+   * Optimistic: the switch moves the moment it is clicked and only moves back
+   * if the save fails — on a list of a hundred agents being set up one after
+   * another, waiting on a round trip per click would make the page feel stuck.
+   */
+  const togglePopupMutation = useMutation({
+    mutationFn: async ({ id, postCallPopup }: { id: string; postCallPopup: boolean }) => {
+      const r = await fetch(`/api/users/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ postCallPopup }),
+      });
+      const json = await r.json().catch(() => null);
+      if (!r.ok || json?.error) throw new Error(typeof json?.error === 'string' ? json.error : 'Could not save');
+      return json;
+    },
+    onMutate: async ({ id, postCallPopup }) => {
+      await queryClient.cancelQueries({ queryKey: ['users'] });
+      const previous = queryClient.getQueryData<UserRecord[]>(['users']);
+      queryClient.setQueryData<UserRecord[]>(['users'], (old) =>
+        (old ?? []).map((u) => (u.id === id ? { ...u, postCallPopup } : u)),
+      );
+      return { previous };
+    },
+    onError: (err: Error, _vars, ctx) => {
+      if (ctx?.previous) queryClient.setQueryData(['users'], ctx.previous);
+      toast({ variant: 'destructive', title: 'Could not change the call popup', description: err.message });
+    },
+    onSuccess: (_d, { postCallPopup }) => {
+      toast({ title: postCallPopup ? 'After-call popup turned on' : 'After-call popup turned off' });
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['users'] }),
   });
 
   const filteredUsers = users.filter((u) => {
@@ -308,6 +372,9 @@ export default function SuperAdminPage() {
                 <TableRow>
                   <TableHead>User ID</TableHead>
                   <TableHead className="whitespace-nowrap">DialShree ID</TableHead>
+                  <TableHead className="whitespace-nowrap" title="Pop up the lead and a feedback form as soon as a call ends — for inbound / one-way calling agents">
+                    Call Popup
+                  </TableHead>
                   <TableHead>Name</TableHead>
                   <TableHead>Email</TableHead>
                   <TableHead>Phone</TableHead>
@@ -334,6 +401,25 @@ export default function SuperAdminPage() {
                         not make calls, and for an agent it means click-to-call
                         cannot bridge — so an em dash here is worth noticing. */}
                     <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground">{user.dialshreeId || '—'}</TableCell>
+                    <TableCell>
+                      <div
+                        className="flex items-center gap-2"
+                        title={
+                          user.dialshreeId
+                            ? undefined
+                            : 'No DialShree ID — calls can only be matched to this user by email'
+                        }
+                      >
+                        <Switch
+                          checked={!!user.postCallPopup}
+                          onCheckedChange={(v) => togglePopupMutation.mutate({ id: user.id, postCallPopup: v })}
+                          aria-label={`After-call popup for ${user.name}`}
+                        />
+                        <span className={`text-xs ${user.postCallPopup ? 'font-medium text-foreground' : 'text-muted-foreground'}`}>
+                          {user.postCallPopup ? 'On' : 'Off'}
+                        </span>
+                      </div>
+                    </TableCell>
                     <TableCell className="whitespace-nowrap font-medium">{user.name}</TableCell>
                     <TableCell className="whitespace-nowrap text-muted-foreground">{user.email}</TableCell>
                     <TableCell className="whitespace-nowrap text-muted-foreground tabular-nums">{user.phone || '—'}</TableCell>
@@ -384,7 +470,7 @@ export default function SuperAdminPage() {
                 ))}
                 {filteredUsers.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={13} className="text-center text-muted-foreground py-8">
+                    <TableCell colSpan={14} className="text-center text-muted-foreground py-8">
                       No users found
                     </TableCell>
                   </TableRow>
@@ -451,6 +537,10 @@ export default function SuperAdminPage() {
               </p>
               {errors.dialshreeId && <p className="text-xs text-destructive">{errors.dialshreeId.message}</p>}
             </div>
+            <PostCallPopupField
+              checked={!!watch('postCallPopup')}
+              onChange={(v) => setValue('postCallPopup', v)}
+            />
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>Agent Zone</Label>
@@ -602,6 +692,10 @@ export default function SuperAdminPage() {
               </p>
               {editForm.formState.errors.dialshreeId && <p className="text-xs text-destructive">{editForm.formState.errors.dialshreeId.message}</p>}
             </div>
+            <PostCallPopupField
+              checked={!!editForm.watch('postCallPopup')}
+              onChange={(v) => editForm.setValue('postCallPopup', v)}
+            />
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>Agent Zone</Label>

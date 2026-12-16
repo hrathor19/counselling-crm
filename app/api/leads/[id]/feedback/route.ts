@@ -9,11 +9,15 @@ import { hasPermission } from '@/lib/permissions';
 import { canAccessLead } from '@/lib/lead-access';
 import { istWallClockToInstant } from '@/lib/ist-time';
 import { Feature } from '@prisma/client';
+import { closePromptsForFeedback, announcePromptChange, PROMPT_WINDOW_HOURS } from '@/lib/post-call-prompts';
 
 const feedbackSchema = z.object({
   feedbackOptionId: z.string().min(1, 'Please select a feedback option'),
   remarks:     z.string().trim().min(1, 'Remarks are required').max(1000),
   scheduledAt: z.string().nullable().optional(),
+  // Set by the after-call popup: the call this feedback is about. See the
+  // assignment exception below and lib/post-call-prompts.ts.
+  callLogId:   z.string().nullable().optional(),
 });
 
 export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
@@ -62,17 +66,51 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
 
   if (!lead) return NextResponse.json({ error: 'Lead not found' }, { status: 404 });
 
-  if (session.user.role === 'COUNSELLING_AGENT' && lead.assignedToId !== session.user.id) {
-    return NextResponse.json({ error: 'This lead is not assigned to you' }, { status: 403 });
-  }
-
-  const currentCount = lead._count.feedbacks;
-
   const body = await req.json();
   const parsed = feedbackSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
   }
+
+  /**
+   * The call the after-call popup is answering, if any — and only if it is
+   * genuinely this agent's, still open, recent, and about this lead (or about
+   * no lead yet: an unknown caller the agent has just identified).
+   */
+  const promptCall = parsed.data.callLogId
+    ? await prisma.callLog.findFirst({
+        where: {
+          id: parsed.data.callLogId,
+          agentId: session.user.id,
+          feedbackPromptClosedAt: null,
+          feedbackPromptAt: { gte: new Date(Date.now() - PROMPT_WINDOW_HOURS * 3600_000) },
+          OR: [{ leadId: params.id }, { leadId: null }],
+        },
+        select: { id: true, leadId: true },
+      })
+    : null;
+
+  /**
+   * Agents may only log feedback on their own leads — with one exception.
+   *
+   * On inbound calling the dialer hands a call to whichever agent is free, so
+   * the agent who spoke to a student is often not the one the lead is assigned
+   * to. Refusing them would throw away the only first-hand account of the call.
+   * The exception is narrow: the dialer itself must have attributed THIS call,
+   * to THIS lead, to THIS agent (promptCall.leadId === lead). An unknown-caller
+   * call grants nothing — the agent picked the lead from a search that only
+   * lists leads they can already see, so the ordinary rule applies.
+   */
+  const spokeOnThisCall = promptCall?.leadId === params.id;
+  if (
+    session.user.role === 'COUNSELLING_AGENT' &&
+    lead.assignedToId !== session.user.id &&
+    !spokeOnThisCall
+  ) {
+    return NextResponse.json({ error: 'This lead is not assigned to you' }, { status: 403 });
+  }
+
+  const currentCount = lead._count.feedbacks;
 
   try {
     const { feedbackOptionId, remarks, scheduledAt } = parsed.data;
@@ -130,10 +168,33 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
         }
       }
 
-      return fb;
+      // An unknown caller the agent has now identified: attach the call to
+      // the lead, so it shows in that lead's call history and reports from
+      // here on. Only ever fills an empty link — never re-points a call the
+      // dialer already matched.
+      if (promptCall && promptCall.leadId === null) {
+        await tx.callLog.updateMany({
+          where: { id: promptCall.id, leadId: null },
+          data: { leadId: params.id },
+        });
+      }
+
+      // Feedback answers any after-call popup waiting on this lead for this
+      // agent, wherever it was given from — see closePromptsForFeedback.
+      const closedPrompt = await closePromptsForFeedback(tx, {
+        agentId: session.user.id,
+        leadId: params.id,
+        callLogId: promptCall?.id ?? null,
+      });
+
+      return { fb, closedPrompt };
     });
 
-    return NextResponse.json({ success: true, ...feedback }, { status: 201 });
+    // After commit, so the agent's other tabs re-read a queue that already
+    // reflects it.
+    if (feedback.closedPrompt) announcePromptChange(session.user.id);
+
+    return NextResponse.json({ success: true, ...feedback.fb }, { status: 201 });
   } catch (err) {
     console.error('[lead-feedback POST]', err);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

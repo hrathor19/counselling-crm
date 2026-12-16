@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { parseDialerCall, DialerWebhookError } from '@/lib/dialshree-webhook';
 import { pushRecordingToIntegrations } from '@/lib/lead-integration-engine';
+import { notifyPostCallChanged } from '@/lib/post-call-events';
 
 /**
  * DialShree's post-call webhook.
@@ -72,10 +73,12 @@ export async function POST(req: NextRequest) {
     // Match the dialer seat to a CRM user. The seat id is the reliable link —
     // it is the same value click-to-call sends as `agent_user` — with email as a
     // fallback for calls the agent placed outside the CRM.
+    // postCallPopup rides along so the after-call popup decision below costs
+    // no extra query.
     const agent = facts.agentSeat
-      ? await prisma.user.findUnique({ where: { dialshreeId: facts.agentSeat }, select: { id: true } })
+      ? await prisma.user.findUnique({ where: { dialshreeId: facts.agentSeat }, select: { id: true, postCallPopup: true } })
       : facts.agentEmail
-        ? await prisma.user.findFirst({ where: { email: facts.agentEmail }, select: { id: true } })
+        ? await prisma.user.findFirst({ where: { email: facts.agentEmail }, select: { id: true, postCallPopup: true } })
         : null;
 
     // Match the number to a lead. A phone can legitimately belong to more than
@@ -168,6 +171,34 @@ export async function POST(req: NextRequest) {
         });
       } catch (err) {
         console.error('[dialshree webhook] missed-call notification failed:', err);
+      }
+    }
+
+    /**
+     * Queue the after-call feedback popup — see User.postCallPopup.
+     *
+     * Four conditions, each load-bearing:
+     * - the agent has the popup switched on (click-to-call agents do not);
+     * - the call is NEW — the dialer retries, and a retry must not re-open a
+     *   popup the agent already answered;
+     * - the parties actually spoke. On one-way / predictive dialing the dialer
+     *   burns through unanswered numbers without the agent ever hearing them,
+     *   so asking for feedback on those would be asking about calls they never
+     *   had. A missed inbound call already gets its own notification above.
+     * - it was attributed to a real CRM user (the agent check).
+     *
+     * Best-effort, like the missed-call notification: the call is stored, and
+     * failing the webhook over a popup would make the dialer resend it.
+     */
+    if (agent?.postCallPopup && !alreadyStored && facts.connected === true) {
+      try {
+        await prisma.callLog.update({
+          where: { id: saved.id },
+          data: { feedbackPromptAt: new Date() },
+        });
+        notifyPostCallChanged(agent.id);
+      } catch (err) {
+        console.error('[dialshree webhook] could not queue the after-call popup:', err);
       }
     }
 

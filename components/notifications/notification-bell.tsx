@@ -51,8 +51,9 @@ function notificationTarget(n: NotificationItem): { href: string; label: string 
   }
 }
 
-// Pleasant ascending C-E-G chime using Web Audio API — no audio file needed
-function playChime() {
+// Pleasant ascending C-E-G chime using Web Audio API — no audio file needed.
+// Exported for the after-call popup, so both announce themselves the same way.
+export function playChime() {
   try {
     const ctx  = new AudioContext();
     const now  = ctx.currentTime;

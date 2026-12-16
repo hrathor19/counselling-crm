@@ -20,6 +20,40 @@ cause and is still unfixed.
 
 ## 1. What is waiting to go out
 
+### After-call feedback popup for inbound / one-way agents  *(DDL FIRST, then code)*
+
+Built 2026-12-16, **not deployed, not committed.** When DialShree posts a new,
+connected call for an agent whose "Call Popup" switch is on (Manage Users), a
+popup with the lead and a feedback form appears on that agent's screen within
+~0.1s. Click-to-call agents leave it off and see no change.
+
+1. `prisma/migrations/20261216000000_post_call_popup` — `User.postCallPopup`
+   plus three nullable `CallLog` columns. All metadata-only on Postgres 11+, no
+   table rewrite. **Build the index by hand first, `CONCURRENTLY`**: CallLog is
+   705k rows on the Azure DB and a plain CREATE INDEX locks it against the
+   dialer webhook while it builds:
+   `CREATE INDEX CONCURRENTLY IF NOT EXISTS "CallLog_agentId_feedbackPromptAt_idx" ON "CallLog" ("agentId", "feedbackPromptAt");`
+   then run the migration file (its index line is then a no-op), then check
+   `indisvalid`.
+2. Then the code (`npx prisma generate` before the build).
+
+Things worth knowing:
+- **Real-time relies on one Node process** (lib/post-call-events.ts, an
+  in-process emitter). True on the old pm2 box; if the new server runs more
+  than one instance, popups still arrive but via the 15s safety poll instead of
+  instantly. Verify the new server's process model.
+- **Narrow permission exception, by design:** on inbound calling the dialer
+  hands a call to whoever is free, so an agent can log feedback on a lead
+  assigned to someone else — but only via the popup, only for a call the
+  dialer attributed to them on that exact lead, and only while it is open.
+  Verified a forged call id, a different lead's call and a replay are refused.
+- Feedback given from the drawer also closes that agent's open popup for the
+  same lead, so nobody is asked twice.
+- Agents must be checked in to save (the existing attendance gate) — the popup
+  opens the existing check-in dialog, same as the drawer.
+- The drawer's follow-up form was extracted into
+  `components/leads/lead-feedback-form.tsx` so both share one implementation.
+
 ### A ROOT_USER role, identical to Super Admin  *(DDL FIRST, then code)*
 
 Himanshu asked for a new role with every Super Admin permission, so he can

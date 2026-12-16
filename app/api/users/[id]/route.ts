@@ -8,6 +8,7 @@ import { Role, WorkType } from '@prisma/client';
 import { logActivity, isRootLevel } from '@/lib/permissions';
 import { moveAgentToTeamLead, moveAgentToTeam } from '@/lib/team-sync';
 import { unassignLeads } from '@/lib/lead-unassign';
+import { notifyPostCallChanged } from '@/lib/post-call-events';
 
 // Optional, but must be a real 10-digit number when provided. An empty string
 // becomes NULL so clearing the field in the edit form actually clears it —
@@ -39,6 +40,8 @@ const updateUserSchema = z.object({
   rejectionReason: z.string().optional(),
   // DialShree dialer seat — see the note on the field in schema.prisma.
   dialshreeId: z.string().trim().max(64).optional().nullable(),
+  // After-call feedback popup — see User.postCallPopup in schema.prisma.
+  postCallPopup: z.boolean().optional(),
   // Reporting attributes — see the notes on the fields in schema.prisma.
   zone:     z.string().trim().max(40).optional().nullable(),
   language: z.string().trim().max(80).optional().nullable(),
@@ -180,6 +183,12 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
 
     return u;
   });
+
+  // The after-call popup switch reaches the agent's open screen now, not on
+  // their stream's next safety poll. After the commit, deliberately: nudged
+  // from inside the transaction, the stream re-reads the old value and the
+  // switch appears to do nothing.
+  if (parsed.data.postCallPopup !== undefined) notifyPostCallChanged(params.id);
 
   return NextResponse.json(user);
   } catch (error) {

@@ -6,6 +6,7 @@ import { ThemeProvider } from 'next-themes';
 import { useState } from 'react';
 import { Toaster } from '@/components/ui/toaster';
 import { CheckInRequiredDialog } from '@/components/attendance/check-in-required-dialog';
+import { PostCallPopup } from '@/components/calls/post-call-popup';
 
 export function Providers({ children }: { children: React.ReactNode }) {
   const [queryClient] = useState(
@@ -34,6 +35,10 @@ export function Providers({ children }: { children: React.ReactNode }) {
               Call button. Renders nothing until a request is refused for want
               of attendance. */}
           <CheckInRequiredDialog />
+          {/* Same reasoning: an inbound agent's call can end while they are on
+              any page, including the standalone lead profile. Does nothing for
+              users without the popup switched on in Manage Users. */}
+          <PostCallPopup />
         </QueryClientProvider>
       </SessionProvider>
     </ThemeProvider>

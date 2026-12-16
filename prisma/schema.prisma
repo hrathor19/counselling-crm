@@ -245,6 +245,13 @@ model User {
   // seat, which would ring the wrong person.
   dialshreeId String? @unique
 
+  /// Show the after-call feedback popup the moment DialShree reports a call
+  /// this user took has ended. For agents on inbound / one-way calling, whose
+  /// calls arrive on a headset without them touching the CRM — they have no
+  /// Call button press to anchor feedback to. Click-to-call agents leave it
+  /// off. Toggled per user from Manage Users.
+  postCallPopup Boolean @default(false)
+
   // Second-factor 6-digit PIN gating especially destructive Super Admin
   // tools (e.g. Bulk Delete Leads) — separate from the account password.
   // Null until the admin sets one up from their profile page.
@@ -1295,6 +1302,18 @@ model CallLog {
 
   recordingUrl String?
 
+  /// After-call feedback popup state — see User.postCallPopup.
+  /// Stamped by the webhook when a NEW, connected call lands for an agent who
+  /// has the popup on; null for every other call, so these columns cost
+  /// nothing on the click-to-call path.
+  feedbackPromptAt       DateTime?
+  /// When the popup for this call was resolved — feedback saved, or skipped.
+  /// Null while it is still waiting on the agent.
+  feedbackPromptClosedAt DateTime?
+  /// FEEDBACK or SKIPPED, so "how many calls went without feedback" can be
+  /// answered later instead of guessed.
+  feedbackPromptOutcome  String?
+
   /// The untouched webhook body. Anything not modelled above is still here.
   payload Json
 
@@ -1310,6 +1329,8 @@ model CallLog {
   @@index([phoneNumber])
   @@index([startedAt])
   @@index([connected])
+  // Pending after-call popups for one agent: agentId = ? AND feedbackPromptAt >= ?
+  @@index([agentId, feedbackPromptAt])
 }
 
 /// What a scheduled email contains.
