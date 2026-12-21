@@ -12,12 +12,15 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/use-toast';
+import { ToastAction } from '@/components/ui/toast';
+import { LeadDetailDrawer } from '@/components/leads/lead-detail-drawer';
 import { usePermissions } from '@/lib/usePermissions';
 import { cn } from '@/lib/utils';
 import { formatIstDateTime } from '@/lib/ist-time';
 import { LeadFeedbackForm, type FeedbackOptionItem } from '@/components/leads/lead-feedback-form';
 import { playChime } from '@/components/notifications/notification-bell';
 import type { PostCallPrompt } from '@/lib/post-call-prompts';
+import type { CallStartEvent } from '@/lib/post-call-events';
 
 /** Shown in the background tab's title while a popup is waiting. */
 const ATTENTION_TITLE = 'Call ended · feedback needed';
@@ -28,6 +31,23 @@ const ATTENTION_TITLE = 'Call ended · feedback needed';
  * before a page reload just shows quietly — reloading should not ring.
  */
 const JUST_ENDED_MS = 2 * 60_000;
+
+/**
+ * Puts a message in the tab title until the agent looks at the tab, so a call
+ * that arrives while they are in another tab or app is not missed.
+ */
+function flagTab(message: string) {
+  if (document.visibilityState !== 'hidden') return;
+  const original = document.title.replace(/^.* — /, '');
+  document.title = `${message} — ${original}`;
+  const restore = () => {
+    if (document.visibilityState === 'visible') {
+      document.title = original;
+      document.removeEventListener('visibilitychange', restore);
+    }
+  };
+  document.addEventListener('visibilitychange', restore);
+}
 
 /** "3:41" — the same clock the drawer's call history uses. */
 function clock(seconds: number | null): string | null {
@@ -80,6 +100,18 @@ function PostCallPopupInner() {
   const seenIds = useRef<Set<string>>(new Set());
 
   /**
+   * The lead the dialer has just put through to this agent, shown in the same
+   * side panel All Leads uses. Keyed per call so each one opens fresh on
+   * Overview. See /api/webhooks/dialshree/call-start.
+   */
+  const [screenPop, setScreenPop] = useState<{ leadId: string; callId: string } | null>(null);
+  const screenPopRef = useRef<HTMLDivElement>(null);
+  const handledCallStarts = useRef<Set<string>>(new Set());
+  // The stream effect below is set up once; this always points at the
+  // current render's handler so it sees the current popup state.
+  const onCallStartRef = useRef<(event: CallStartEvent) => void>(() => {});
+
+  /**
    * Is the popup on for me? Re-asked every minute while the stream is closed,
    * so an admin switching it on takes effect without the agent signing out.
    * The same request delivers whatever is already waiting.
@@ -107,6 +139,11 @@ function PostCallPopupInner() {
       try {
         setPrompts(JSON.parse((e as MessageEvent).data) as PostCallPrompt[]);
       } catch { /* malformed frame — the next one replaces it */ }
+    });
+    es.addEventListener('call-start', (e) => {
+      try {
+        onCallStartRef.current(JSON.parse((e as MessageEvent).data) as CallStartEvent);
+      } catch { /* malformed frame — nothing to open */ }
     });
     es.addEventListener('disabled', () => {
       es.close();
@@ -155,6 +192,62 @@ function PostCallPopupInner() {
     if (!activeId || !queue.some((p) => p.callLogId === activeId)) setActiveId(queue[0].callLogId);
   }, [queue, activeId]);
 
+  /**
+   * A call has just been put through to this agent.
+   *
+   * Opens the lead straight away, unless doing so would get in the agent's way
+   * or throw away their work — then it offers the lead in a notice instead:
+   * - the after-call popup is up (the dialer often connects the next call
+   *   before the last one's feedback is in);
+   * - the panel already open from an earlier call has unsaved remarks.
+   */
+  onCallStartRef.current = (event: CallStartEvent) => {
+    if (handledCallStarts.current.has(event.id)) return;
+    handledCallStarts.current.add(event.id);
+
+    const who = event.leadName ?? event.phone ?? 'Unknown number';
+    flagTab(`Call connected · ${who}`);
+
+    if (!event.leadId) {
+      toast({
+        title: 'Call connected',
+        description: `${event.phone ?? 'This number'} is not a lead in the CRM. You can pick the lead when the call ends.`,
+        duration: 15_000,
+      });
+      return;
+    }
+    if (!event.accessible) {
+      toast({
+        title: `Call connected: ${who}`,
+        description: `This lead is assigned to ${event.assignedToName ?? 'another counsellor'}, so it can't open here. You can add feedback when the call ends.`,
+        duration: 15_000,
+      });
+      return;
+    }
+
+    const leadId = event.leadId;
+    const open = () => {
+      setMinimized(true);
+      setScreenPop({ leadId, callId: event.id });
+    };
+    const popupShowing = queue.length > 0 && !minimized;
+    const unsavedRemarks = Array.from(screenPopRef.current?.querySelectorAll('textarea') ?? [])
+      .some((t) => t.value.trim() !== '');
+
+    if (popupShowing || unsavedRemarks) {
+      toast({
+        title: `Call connected: ${who}`,
+        description: popupShowing
+          ? 'Finish the feedback for your last call, then open this lead.'
+          : 'Your unsaved remarks are still open. Open this lead when you are ready.',
+        action: <ToastAction altText={`Open ${who}`} onClick={open}>Open</ToastAction>,
+        duration: 60_000,
+      });
+      return;
+    }
+    setScreenPop({ leadId, callId: event.id });
+  };
+
   const { data: feedbackOptions = [] } = useQuery<FeedbackOptionItem[]>({
     queryKey: ['feedback-options'],
     queryFn: () =>
@@ -165,7 +258,18 @@ function PostCallPopupInner() {
     enabled: canSubmit && queue.length > 0,
   });
 
-  if (!enabled || queue.length === 0) return null;
+  const drawer = screenPop ? (
+    <div ref={screenPopRef}>
+      <LeadDetailDrawer
+        key={screenPop.callId}
+        leadId={screenPop.leadId}
+        onClose={() => setScreenPop(null)}
+        canSubmitFeedback={canSubmit}
+      />
+    </div>
+  ) : null;
+
+  if (!enabled || queue.length === 0) return drawer;
 
   const index = Math.max(0, queue.findIndex((p) => p.callLogId === activeId));
   const active = queue[index];
@@ -200,6 +304,8 @@ function PostCallPopupInner() {
 
   if (minimized) {
     return (
+      <>
+      {drawer}
       <button
         type="button"
         onClick={() => setMinimized(false)}
@@ -217,10 +323,13 @@ function PostCallPopupInner() {
           <span className="block text-xs text-muted-foreground">Click to continue</span>
         </span>
       </button>
+      </>
     );
   }
 
   return (
+    <>
+    {drawer}
     <Dialog open onOpenChange={(open) => { if (!open) setMinimized(true); }}>
       <DialogContent
         className="max-h-[92dvh] max-w-3xl gap-0 overflow-y-auto p-0"
@@ -261,6 +370,7 @@ function PostCallPopupInner() {
         </div>
       </DialogContent>
     </Dialog>
+    </>
   );
 }
 

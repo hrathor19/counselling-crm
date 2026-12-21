@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { timingSafeEqual } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { parseDialerCall, DialerWebhookError } from '@/lib/dialshree-webhook';
 import { pushRecordingToIntegrations } from '@/lib/lead-integration-engine';
 import { notifyPostCallChanged } from '@/lib/post-call-events';
+import { dialshreeSecretMatches } from '@/lib/dialshree-webhook-auth';
 
 /**
  * DialShree's post-call webhook.
@@ -24,19 +24,6 @@ import { notifyPostCallChanged } from '@/lib/post-call-events';
 
 export const dynamic = 'force-dynamic';
 
-/** Constant-time compare, so a wrong secret cannot be found byte by byte. */
-function secretMatches(provided: string | null): boolean {
-  const expected = process.env.DIALSHREE_WEBHOOK_SECRET;
-  if (!expected || !provided) return false;
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  // timingSafeEqual throws on a length mismatch, which would itself leak the
-  // length, so unequal lengths are compared against a fixed-size digest-free
-  // stand-in and always fail.
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
-}
-
 export async function POST(req: NextRequest) {
   if (!process.env.DIALSHREE_WEBHOOK_SECRET) {
     console.error('[dialshree webhook] DIALSHREE_WEBHOOK_SECRET is not set — rejecting');
@@ -45,7 +32,7 @@ export async function POST(req: NextRequest) {
 
   const url = new URL(req.url);
   const provided = url.searchParams.get('token') ?? req.headers.get('x-webhook-secret');
-  if (!secretMatches(provided)) {
+  if (!dialshreeSecretMatches(provided)) {
     return NextResponse.json({ status: false, error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -81,17 +68,27 @@ export async function POST(req: NextRequest) {
         ? await prisma.user.findFirst({ where: { email: facts.agentEmail }, select: { id: true, postCallPopup: true } })
         : null;
 
-    // Match the number to a lead. A phone can legitimately belong to more than
+    // Match the call to a lead.
+    //
+    // The CRM lead id in `vendor_lead_code` wins when the dialer sends one:
+    // one student is usually several leads (one per college), all sharing a
+    // phone number, so only the id says which of them the dialer called.
+    //
+    // Otherwise match by number. A phone can legitimately belong to more than
     // one lead here, so prefer one assigned to the agent who made the call and
     // fall back to the most recently touched — never guess silently across
     // agents.
+    // name is carried so a missed-call notification can say who rang rather
+    // than just quoting a phone number back at the agent.
+    const byCode = facts.leadCode
+      ? await prisma.lead.findUnique({ where: { id: facts.leadCode }, select: { id: true, name: true } })
+      : null;
     const lead =
+      byCode ??
       (agent
         ? await prisma.lead.findFirst({
             where: { phone: facts.phoneKey, assignedToId: agent.id },
             orderBy: { updatedAt: 'desc' },
-            // name is carried so a missed-call notification can say who rang
-            // rather than just quoting a phone number back at the agent.
             select: { id: true, name: true },
           })
         : null) ??
@@ -192,11 +189,23 @@ export async function POST(req: NextRequest) {
      */
     if (agent?.postCallPopup && !alreadyStored && facts.connected === true) {
       try {
+        // With the call-start panel, the agent may already have given feedback
+        // on this lead DURING the call. Asking again the moment it ends would
+        // be a duplicate, so the prompt is recorded as already answered.
+        const answeredDuringCall =
+          saved.leadId && facts.startedAt
+            ? (await prisma.leadFeedback.count({
+                where: { leadId: saved.leadId, agentId: agent.id, createdAt: { gte: facts.startedAt } },
+              })) > 0
+            : false;
+        const now = new Date();
         await prisma.callLog.update({
           where: { id: saved.id },
-          data: { feedbackPromptAt: new Date() },
+          data: answeredDuringCall
+            ? { feedbackPromptAt: now, feedbackPromptClosedAt: now, feedbackPromptOutcome: 'FEEDBACK' }
+            : { feedbackPromptAt: now },
         });
-        notifyPostCallChanged(agent.id);
+        if (!answeredDuringCall) notifyPostCallChanged(agent.id);
       } catch (err) {
         console.error('[dialshree webhook] could not queue the after-call popup:', err);
       }
@@ -245,7 +254,7 @@ export async function GET(req: NextRequest) {
   if (!process.env.DIALSHREE_WEBHOOK_SECRET) {
     return NextResponse.json({ status: false, error: 'Webhook not configured' }, { status: 503 });
   }
-  if (!secretMatches(provided)) {
+  if (!dialshreeSecretMatches(provided)) {
     return NextResponse.json({ status: false, error: 'Unauthorized' }, { status: 401 });
   }
   return NextResponse.json({ status: true, message: 'DialShree call webhook is live. POST call data here.' });

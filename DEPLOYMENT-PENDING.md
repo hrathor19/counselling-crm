@@ -22,7 +22,7 @@ cause and is still unfixed.
 
 ### After-call feedback popup for inbound / one-way agents  *(DDL FIRST, then code)*
 
-Built 2026-12-16, **not deployed, not committed.** When DialShree posts a new,
+Built 2026-12-16, committed `6ed2b07`, **not deployed.** When DialShree posts a new,
 connected call for an agent whose "Call Popup" switch is on (Manage Users), a
 popup with the lead and a feedback form appears on that agent's screen within
 ~0.1s. Click-to-call agents leave it off and see no change.
@@ -53,6 +53,43 @@ Things worth knowing:
   opens the existing check-in dialog, same as the drawer.
 - The drawer's follow-up form was extracted into
   `components/leads/lead-feedback-form.tsx` so both share one implementation.
+
+### Call-start screen pop: open the lead's side panel when the dialer connects  *(code only, no DDL — ships WITH or AFTER the popup above)*
+
+Built 2026-12-21, **not deployed.** New GET (and POST) endpoint
+`/api/webhooks/dialshree/call-start`. DialShree calls it when it puts a call
+through to an agent; the CRM opens that lead's side panel (the All Leads
+drawer) on the agent's screen in ~0.1–1s. Same per-user "Call Popup" switch.
+Nothing is written to the database at call start.
+
+URL to give DialShree (one line; `token` = the production
+`DIALSHREE_WEBHOOK_SECRET`, sent privately, never in a ticket or chat):
+
+    https://<crm-host>/api/webhooks/dialshree/call-start?token=SECRET&phone=--A--phone_number--B--&user=--A--user--B--&uniqueid=--A--uniqueid--B--&lead_code=--A--vendor_lead_code--B--&campaign=--A--campaign--B--
+
+- **Ask DialShree** that it fires when the call connects TO THE AGENT, not when
+  the customer's phone starts ringing.
+- **`lead_code` must be the CRM lead id (`LID…`)** in the dialer upload's
+  `vendor_lead_code`. On production 93% of dialled numbers belong to several
+  leads (one student, one lead per college), so phone matching alone often
+  opens the wrong college. Only `LID<digits>` is accepted — production already
+  carries seat numbers ("100207") in that field, which must not be read as
+  leads. Without a code it falls back to the agent's own most recent lead on
+  that number.
+- **The post-call webhook now also prefers `vendor_lead_code`** for
+  `CallLog.leadId` (same `LID…` rule). No change until DialShree sends LIDs.
+- **No second ask:** if the agent saves feedback on that lead during the call,
+  the after-call popup is recorded as already answered.
+- Lead assigned to someone else → a notice, not the panel (opening it would
+  need an exception in 15 lead routes). Unknown number → a notice. Unsaved
+  remarks in the open panel, or the after-call popup on screen → a notice
+  with an Open button instead of switching.
+- Always replies HTTP 200 once authenticated, with `result`
+  (`opened` / `not_accessible` / `lead_not_found` / `duplicate` /
+  `agent_not_found` / `popup_off` / `missing_fields`) for whoever tests it.
+  A dialer retry of the same `uniqueid` within 10 min opens nothing twice.
+- Same single-process caveat as the popup: the push is in-process. A tab
+  that connects within 20s of a call start still gets it.
 
 ### A ROOT_USER role, identical to Super Admin  *(DDL FIRST, then code)*
 

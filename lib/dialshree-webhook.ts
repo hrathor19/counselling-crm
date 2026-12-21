@@ -23,6 +23,11 @@ export interface DialerCallFacts {
   phoneNumber: string;
   /** Last 10 digits — what Lead.phone stores. */
   phoneKey: string;
+  /**
+   * The CRM lead id carried in `vendor_lead_code`, when the lead was uploaded
+   * to the dialer with one. See `leadIdFromCode` — anything else is null.
+   */
+  leadCode: string | null;
   agentSeat: string | null;
   /** `security_phrase` verbatim — the dialer's own tag on the call. */
   securityPhrase: string | null;
@@ -129,6 +134,30 @@ export function stickySeat(d: Record<string, unknown>): string | null {
   return null;
 }
 
+/**
+ * True for a dialer URL variable the dialer left unfilled, e.g. a literal
+ * "--A--vendor_lead_code--B--". Vicidial-style dialers send the placeholder
+ * text itself when a field has no value, and it must read as "absent".
+ */
+export function isUnfilledPlaceholder(value: string): boolean {
+  return /^--A--.*--B--$/.test(value);
+}
+
+/**
+ * The CRM lead id in a dialer `vendor_lead_code`, or null.
+ *
+ * Only the CRM's own shape (`LID` + digits, case-insensitive) is accepted.
+ * Production already carries other values in this field — the agent seat
+ * ("100207") on sticky calls — so a bare number must NOT be read as a lead:
+ * "100207" would become LID100207, a real but unrelated student.
+ */
+export function leadIdFromCode(value: unknown): string | null {
+  const s = str(value);
+  if (s === null || isUnfilledPlaceholder(s)) return null;
+  const m = /^LID(\d+)$/i.exec(s);
+  return m ? `LID${m[1]}` : null;
+}
+
 export function phoneKeyOf(value: unknown): string {
   const digits = (str(value) ?? '').replace(/\D+/g, '');
   return digits.length > 10 ? digits.slice(-10) : digits;
@@ -209,6 +238,7 @@ export function parseDialerCall(body: unknown): DialerCallFacts {
     phoneCode: str((str(d.phone_code) ?? '').replace(/\D+/g, '')),
     phoneNumber,
     phoneKey,
+    leadCode: leadIdFromCode(d.vendor_lead_code),
     /**
      * Sticky FIRST, `user` second — not the other way round.
      *

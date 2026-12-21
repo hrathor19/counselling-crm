@@ -3,7 +3,7 @@ import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import { loadPendingPrompts } from '@/lib/post-call-prompts';
-import { onPostCallChanged } from '@/lib/post-call-events';
+import { onCallStart, onPostCallChanged, recentCallStart } from '@/lib/post-call-events';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -19,7 +19,10 @@ const MAX_CONNECTION_MS = 30 * 60 * 1000;
 const SAFETY_POLL_MS = 15_000;
 
 /**
- * Live after-call popup queue for one agent.
+ * Live after-call popup queue for one agent — and, on the same connection,
+ * the dialer's call-start events that open a lead's side panel the moment a
+ * call is put through (see /api/webhooks/dialshree/call-start). One stream per
+ * tab carries both, rather than two held-open connections.
  *
  * Sends the WHOLE pending queue on every change rather than deltas: it is a
  * handful of rows, and a full snapshot means every open tab converges on the
@@ -88,17 +91,24 @@ export async function GET(req: NextRequest) {
       }
 
       const unsubscribe = onPostCallChanged(user.id, () => { void refresh(); });
+      // Forwarded as-is: the webhook already resolved and masked everything.
+      const unsubscribeCallStart = onCallStart(user.id, (event) => send('call-start', event));
 
       function teardown() {
         if (closed) return;
         closed = true;
         unsubscribe();
+        unsubscribeCallStart();
         clearInterval(interval);
         clearTimeout(maxLifetimeTimer);
         try { controller.close(); } catch { /* already closed */ }
       }
 
       void refresh();
+      // A call that came through while this tab was (re)connecting — a reload
+      // just as the dialer connects. The client ignores one it already acted on.
+      const recent = recentCallStart(user.id);
+      if (recent) send('call-start', recent);
       const interval = setInterval(() => { void refresh(); }, SAFETY_POLL_MS);
       const maxLifetimeTimer = setTimeout(teardown, MAX_CONNECTION_MS);
       req.signal.addEventListener('abort', teardown);

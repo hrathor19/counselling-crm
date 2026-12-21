@@ -38,3 +38,83 @@ export function onPostCallChanged(userId: string, listener: () => void): () => v
     emitter.off(channel(userId), listener);
   };
 }
+
+// ─── Call start: open the lead on the agent's screen ─────────────────────────
+
+/**
+ * "The dialer has just put this call through to the agent." Unlike the
+ * after-call nudge this carries its payload: nothing is written to the
+ * database at call start (the call is stored once, by the post-call webhook,
+ * so call counts and talk-time reports never see a half-finished row), so
+ * there is nothing for a listener to re-read.
+ */
+export interface CallStartEvent {
+  /** The dialer's call id when sent, so a dialer retry opens nothing twice. */
+  id: string;
+  /** ISO time the CRM heard about the call. */
+  at: string;
+  leadId: string | null;
+  leadName: string | null;
+  /** False when the lead exists but this agent may not open it. */
+  accessible: boolean;
+  /** Who holds the lead, when it is not this agent's — for the notice. */
+  assignedToName: string | null;
+  /** Already masked for the agent's role. */
+  phone: string | null;
+  matchedBy: 'lead_code' | 'phone' | null;
+}
+
+/**
+ * How long a call start is held for a tab that connects just after it fired —
+ * the agent reloading, or the stream reconnecting, as the call comes through.
+ * Long enough to cover a reload, short enough that an old call never pops
+ * open a lead the agent has already moved past.
+ */
+const REPLAY_WINDOW_MS = 20_000;
+/** A dialer retry of the same call within this window is ignored. */
+const DEDUPE_WINDOW_MS = 10 * 60_000;
+
+const globalForCallStart = globalThis as unknown as {
+  callStartState?: { latest: Map<string, CallStartEvent>; seen: Map<string, number> };
+};
+const callStartState = globalForCallStart.callStartState ?? { latest: new Map(), seen: new Map() };
+globalForCallStart.callStartState = callStartState;
+
+const callStartChannel = (userId: string) => `call-start:${userId}`;
+
+/**
+ * Announce a call start to every open tab of the agent. Returns false (and
+ * announces nothing) when the same dialer call id was already announced.
+ */
+export function publishCallStart(userId: string, event: CallStartEvent): boolean {
+  const now = Date.now();
+  // Prune as we go — one entry per call, so the map stays small.
+  callStartState.seen.forEach((t, k) => {
+    if (now - t > DEDUPE_WINDOW_MS) callStartState.seen.delete(k);
+  });
+  const key = `${userId}:${event.id}`;
+  if (callStartState.seen.has(key)) return false;
+  callStartState.seen.set(key, now);
+  callStartState.latest.set(userId, event);
+  emitter.emit(callStartChannel(userId), event);
+  return true;
+}
+
+/** Returns the unsubscribe function. */
+export function onCallStart(userId: string, listener: (event: CallStartEvent) => void): () => void {
+  emitter.on(callStartChannel(userId), listener);
+  return () => {
+    emitter.off(callStartChannel(userId), listener);
+  };
+}
+
+/** The agent's latest call start, if it is recent enough to still act on. */
+export function recentCallStart(userId: string): CallStartEvent | null {
+  const event = callStartState.latest.get(userId);
+  if (!event) return null;
+  if (Date.now() - new Date(event.at).getTime() > REPLAY_WINDOW_MS) {
+    callStartState.latest.delete(userId);
+    return null;
+  }
+  return event;
+}
